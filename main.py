@@ -1,259 +1,429 @@
-import os, json, datetime, requests, calendar
+import calendar
+import datetime
+import json
 import math
-try:
-    import zoneinfo
-except ImportError:
-    pass 
+import os
+import requests
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import zoneinfo
+except ImportError:
+    zoneinfo = None
 
 # --- BRAND CONFIG ---
 BRAND_PURPLE_DARK = (10, 2, 20, 255)
 BRAND_PURPLE_LIGHT = (40, 15, 60, 255)
 NEON_PURPLE_GLOW = (180, 50, 255, 255)
-ACCENT_GOLD_GLOW = (218, 165, 32, 255) 
+ACCENT_GOLD_GLOW = (218, 165, 32, 255)
 
-# Paths for GitHub Actions
+TIMEZONE_NAME = "America/Los_Angeles"
 SAVE_PATH = "out.png"
 ID_FILE = "message_id.txt"
+BG_PATH = "bg.png"
 
 CREDS_JSON = os.getenv("GOOGLE_CREDS_JSON")
 WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL")
 CALENDAR_ID = "9ead18f5408c70117b9a32e804a3b4f1178d95f19abbc240e6220674fdf52ea1@group.calendar.google.com"
 
-calendar.setfirstweekday(calendar.SUNDAY) 
+calendar.setfirstweekday(calendar.SUNDAY)
+
+
+def get_local_tz():
+    if zoneinfo:
+        try:
+            return zoneinfo.ZoneInfo(TIMEZONE_NAME)
+        except Exception:
+            pass
+    return datetime.timezone(datetime.timedelta(hours=-8))
+
 
 def get_local_now():
-    try: return datetime.datetime.now(zoneinfo.ZoneInfo("America/Los_Angeles"))
-    except: return datetime.datetime.now()
+    return datetime.datetime.now(get_local_tz())
+
 
 def get_events(now):
-    creds = service_account.Credentials.from_service_account_info(json.loads(CREDS_JSON))
-    service = build('calendar', 'v3', credentials=creds)
-    utc_now = datetime.datetime.now(datetime.timezone.utc)
-    start = utc_now.replace(day=1, hour=0, minute=0, second=0).isoformat().replace('+00:00', 'Z')
+    if not CREDS_JSON:
+        raise ValueError("Missing GOOGLE_CREDS_JSON environment variable.")
+
+    tz = get_local_tz()
+    creds = service_account.Credentials.from_service_account_info(
+        json.loads(CREDS_JSON),
+        scopes=["https://www.googleapis.com/auth/calendar.readonly"],
+    )
+    service = build("calendar", "v3", credentials=creds, cache_discovery=False)
+
     _, last_day = calendar.monthrange(now.year, now.month)
-    end = utc_now.replace(day=last_day, hour=23, minute=59, second=59).isoformat().replace('+00:00', 'Z')
-    res = service.events().list(calendarId=CALENDAR_ID, timeMin=start, timeMax=end, singleEvents=True, orderBy='startTime').execute()
-    return res.get('items', [])
+    start_local = datetime.datetime(now.year, now.month, 1, 0, 0, 0, tzinfo=tz)
+    end_local = datetime.datetime(now.year, now.month, last_day, 23, 59, 59, tzinfo=tz)
+
+    start_utc = start_local.astimezone(datetime.timezone.utc).isoformat()
+    end_utc = end_local.astimezone(datetime.timezone.utc).isoformat()
+
+    events = []
+    page_token = None
+    while True:
+        res = (
+            service.events()
+            .list(
+                calendarId=CALENDAR_ID,
+                timeMin=start_utc,
+                timeMax=end_utc,
+                timeZone=TIMEZONE_NAME,
+                singleEvents=True,
+                orderBy="startTime",
+                pageToken=page_token,
+            )
+            .execute()
+        )
+        events.extend(res.get("items", []))
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+    return events
+
 
 def format_time(time_str):
-    if not time_str or 'T' not in time_str: return ""
-    dt = datetime.datetime.fromisoformat(time_str.replace('Z', '+00:00'))
-    try:
-        dt_local = dt.astimezone(zoneinfo.ZoneInfo("America/Los_Angeles"))
-    except:
-        dt_local = dt.astimezone(datetime.timezone(datetime.timedelta(hours=-7)))
-    return dt_local.strftime("%I%p").lstrip('0').lower()
+    if not time_str or "T" not in time_str:
+        return ""
+    dt = datetime.datetime.fromisoformat(time_str.replace("Z", "+00:00"))
+    dt_local = dt.astimezone(get_local_tz())
+    return dt_local.strftime("%I:%M%p").replace(":00", "").lstrip("0").lower()
+
 
 def wrap_text(text, font, max_width):
     lines = []
     words = text.split()
     while words:
-        line = ''
+        line = ""
         while words:
-            test_line = line + words[0] + ' '
-            try: w = font.getlength(test_line)
-            except: w = font.getsize(test_line)[0]
-            if w <= max_width: line += words.pop(0) + ' '
-            else: break
-        if not line: line = words.pop(0)
+            test_line = f"{line}{words[0]} "
+            try:
+                w = font.getlength(test_line.strip())
+            except AttributeError:
+                w = font.getsize(test_line.strip())[0]
+            if w <= max_width:
+                line += f"{words.pop(0)} "
+            else:
+                break
+        if not line:
+            line = words.pop(0)
         lines.append(line.strip())
     return lines
 
+
 def draw_heavy_neon_bloom(draw, coords, color, intensity=16):
     for i in range(intensity, 0, -1):
-        alpha = int(180 * (1 / (i ** 1.3)))
+        alpha = max(5, min(255, int(180 * (1 / (i ** 1.3)))))
         glow_color = (*color[:3], alpha)
-        draw.rounded_rectangle([coords[0]-i, coords[1]-i, coords[2]+i, coords[3]+i], radius=15, outline=glow_color, width=i)
+        draw.rounded_rectangle(
+            [coords[0] - i, coords[1] - i, coords[2] + i, coords[3] + i],
+            radius=15,
+            outline=glow_color,
+            width=i,
+        )
     draw.rounded_rectangle(coords, radius=15, outline=(255, 255, 255, 255), width=2)
     draw.rounded_rectangle(coords, radius=15, outline=(*color[:3], 255), width=4)
 
-def get_month_title_position(month_cal, box_w, box_h, margin_x, margin_y):
-    top_blanks = [i for i, day in enumerate(month_cal[0]) if day == 0]
-    bot_blanks = [i for i, day in enumerate(month_cal[-1]) if day == 0]
-    if len(top_blanks) >= len(bot_blanks) and len(top_blanks) > 0:
-        x_start, x_end = margin_x + (top_blanks[0] * box_w), margin_x + (top_blanks[-1] * box_w) + box_w
-        y_start, y_end = margin_y, margin_y + box_h
+
+def find_best_blank_span(month_cal, box_w, box_h, margin_x, margin_y):
+    """Finds the widest contiguous run of empty (0) day slots in top or bottom rows."""
+    candidates = []
+    for row_idx in (0, len(month_cal) - 1):
+        row = month_cal[row_idx]
+        run_start = None
+        for col_idx, day in enumerate(row):
+            if day == 0 and run_start is None:
+                run_start = col_idx
+            elif day != 0 and run_start is not None:
+                candidates.append((row_idx, run_start, col_idx - 1))
+                run_start = None
+        if run_start is not None:
+            candidates.append((row_idx, run_start, len(row) - 1))
+
+    if not candidates:
+        return None
+
+    best_row, start_c, end_c = max(candidates, key=lambda item: item[2] - item[1])
+    x_start = margin_x + start_c * box_w + 14
+    x_end = margin_x + (end_c + 1) * box_w - 14
+    y_start = margin_y + best_row * box_h + 10
+    y_end = margin_y + (best_row + 1) * box_h - 10
+    return x_start, y_start, x_end, y_end
+
+
+def draw_month_title(draw, title_text, font_path, month_cal, box_w, box_h, margin_x, margin_y):
+    span = find_best_blank_span(month_cal, box_w, box_h, margin_x, margin_y)
+    if span:
+        x_start, y_start, x_end, y_end = span
+        max_w = max(80, x_end - x_start)
+        max_h = max(40, y_end - y_start)
+        cx = (x_start + x_end) // 2
+        cy = (y_start + y_end) // 2
     else:
-        x_start, x_end = margin_x + (bot_blanks[0] * box_w), margin_x + (bot_blanks[-1] * box_w) + box_w
-        y_start, y_end = margin_y + (len(month_cal)-1) * box_h, margin_y + (len(month_cal)-1) * box_h + box_h
-    return (x_start + x_end) // 2, (y_start + y_end) // 2
+        max_w = 600
+        max_h = 120
+        cx = 1920 // 2
+        cy = 1080 // 2
+
+    font_size = min(140, max_h)
+    while font_size > 24:
+        font = ImageFont.truetype(font_path, font_size)
+        bbox = draw.textbbox((0, 0), title_text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        if tw <= max_w and th <= max_h:
+            break
+        font_size -= 4
+
+    font = ImageFont.truetype(font_path, font_size)
+    draw.text(
+        (cx + 3, cy + 3),
+        title_text,
+        font=font,
+        fill=(0, 0, 0, 210),
+        anchor="mm",
+    )
+    draw.text(
+        (cx, cy),
+        title_text,
+        font=font,
+        fill=ACCENT_GOLD_GLOW,
+        anchor="mm",
+    )
+
 
 def draw_centered_events(draw, coords, events, font_path, box_w, gap, is_grey=False):
-    base_font_size = 25
+    base_font_size = 24
     all_lines = []
     for ev in events:
-        t_str = format_time(ev['start'].get('dateTime'))
-        summary = ev.get('summary', '').upper() if is_grey else ev.get('summary', '')
+        t_str = format_time(ev.get("start", {}).get("dateTime"))
+        raw_summary = ev.get("summary", "(No Title)")
+        summary = raw_summary.upper() if is_grey else raw_summary
         line = f"{t_str} | {summary}" if t_str else summary
         all_lines.append(line)
 
     current_size = base_font_size
+
     def get_layout(f_size):
         f = ImageFont.truetype(font_path, f_size)
         lh = int(f_size * 1.35)
         wrapped = []
-        for l in all_lines:
-            wrapped.extend(wrap_text(l, f, box_w - 40))
+        for item in all_lines:
+            wrapped.extend(wrap_text(item, f, max(60, (box_w - gap) - 32)))
         return wrapped, lh
 
     chunks, lh = get_layout(current_size)
-    available_h = (coords[3] - coords[1]) - 75 
-    
+    available_h = max(20, (coords[3] - coords[1]) - 68)
+
     while len(chunks) * lh > available_h and current_size > 12:
         current_size -= 1
         chunks, lh = get_layout(current_size)
 
-    if not chunks: return
+    if not chunks:
+        return
 
     final_font = ImageFont.truetype(font_path, current_size)
     total_text_h = len(chunks) * lh
-    start_y = coords[1] + 70 + (available_h - total_text_h) // 2
-    
+    start_y = coords[1] + 58 + max(0, (available_h - total_text_h) // 2)
+    center_x = coords[0] + (box_w - gap) // 2
+
     curr_y = start_y
     for chunk in chunks:
         tw = final_font.getlength(chunk)
-        bg_alpha = 60 if is_grey else 100
-        text_alpha = 100 if is_grey else 255
-        draw.rounded_rectangle([coords[0]+(box_w-gap)//2 - tw//2 - 8, curr_y - (lh//2) + 2, 
-                                coords[0]+(box_w-gap)//2 + tw//2 + 8, curr_y + (lh//2) - 2], 
-                                radius=6, fill=(0, 0, 0, bg_alpha))
-        draw.text((coords[0] + (box_w - gap)//2, curr_y), chunk, font=final_font, fill=(255, 255, 255, text_alpha), anchor="mm")
+        bg_alpha = 70 if is_grey else 120
+        text_alpha = 130 if is_grey else 255
+        draw.rounded_rectangle(
+            [
+                center_x - tw // 2 - 8,
+                curr_y - (lh // 2) + 2,
+                center_x + tw // 2 + 8,
+                curr_y + (lh // 2) - 2,
+            ],
+            radius=6,
+            fill=(0, 0, 0, bg_alpha),
+        )
+        draw.text(
+            (center_x, curr_y),
+            chunk,
+            font=final_font,
+            fill=(255, 255, 255, text_alpha),
+            anchor="mm",
+        )
         curr_y += lh
 
-def create_image(events, now):
+
+def build_background():
+    if os.path.exists(BG_PATH):
+        bg = Image.open(BG_PATH).convert("RGBA").resize((1920, 1080), Image.Resampling.LANCZOS)
+        overlay = Image.new("RGBA", (1920, 1080), (10, 2, 20, 120))
+        return Image.alpha_composite(bg, overlay)
+
     img = Image.new("RGBA", (1920, 1080), BRAND_PURPLE_DARK)
     draw = ImageDraw.Draw(img)
-    
     midnight_edges = (5, 0, 15, 255)
     max_diag = math.sqrt(960**2 + 540**2)
     for y in range(0, 1080, 4):
-        dy = (540 - y)**2
+        dy = (540 - y) ** 2
         for x in range(1920):
-            dist = math.sqrt((960 - x)**2 + dy)
+            dist = math.sqrt((960 - x) ** 2 + dy)
             ratio = min(dist / max_diag, 1.0)
             r = int(BRAND_PURPLE_LIGHT[0] * (1 - ratio) + midnight_edges[0] * ratio)
             g = int(BRAND_PURPLE_LIGHT[1] * (1 - ratio) + midnight_edges[1] * ratio)
             b = int(BRAND_PURPLE_LIGHT[2] * (1 - ratio) + midnight_edges[2] * ratio)
             draw.point((x, y), fill=(r, g, b, 230))
-    
-    GLOBAL_MARGIN = 25 
-    box_w = (1920 - (2 * GLOBAL_MARGIN)) // 7
+    return img
+
+
+def create_image(events, now):
+    img = build_background()
+    draw = ImageDraw.Draw(img)
+
+    global_margin = 25
+    box_w = (1920 - (2 * global_margin)) // 7
     month_cal = calendar.monthcalendar(now.year, now.month)
     num_rows = len(month_cal)
-    box_h = (1080 - (2 * GLOBAL_MARGIN)) // num_rows
-    gap = 12 
+    box_h = (1080 - (2 * global_margin)) // num_rows
+    gap = 12
 
-    title_f = ImageFont.truetype("ariblk.ttf", 185) 
-    num_f = ImageFont.truetype("arial.ttf", 32) 
+    title_font_path = "ariblk.ttf" if os.path.exists("ariblk.ttf") else "arial.ttf"
     font_path = "arial.ttf"
+    num_f = ImageFont.truetype(font_path, 30)
 
-    event_map = {d: [] for d in range(1, 32)}
-    for e in events:
-        start_str = e['start'].get('dateTime', e['start'].get('date'))
-        
-        # Extract year, month, and day safely
-        ev_year = int(start_str[0:4])
-        ev_month = int(start_str[5:7])
-        ev_day = int(start_str[8:10])
-        
-        # ONLY add the event if it matches the current year and month being drawn
-        if ev_year == now.year and ev_month == now.month:
-            event_map[ev_day].append(e)
+    _, last_day = calendar.monthrange(now.year, now.month)
+    event_map = {d: [] for d in range(1, last_day + 1)}
 
-    today_data = None
+    for ev in events:
+        start_obj = ev.get("start", {})
+        start_str = start_obj.get("dateTime") or start_obj.get("date")
+        if not start_str:
+            continue
+
+        if "T" in start_str:
+            dt_local = datetime.datetime.fromisoformat(start_str.replace("Z", "+00:00")).astimezone(get_local_tz())
+            ev_year, ev_month, ev_day = dt_local.year, dt_local.month, dt_local.day
+        else:
+            ev_year = int(start_str[0:4])
+            ev_month = int(start_str[5:7])
+            ev_day = int(start_str[8:10])
+
+        if ev_year == now.year and ev_month == now.month and ev_day in event_map:
+            event_map[ev_day].append(ev)
+
+    today_coords = None
     for r, week in enumerate(month_cal):
         for c, day in enumerate(week):
-            if day == 0: continue
-            coords = [GLOBAL_MARGIN + c * box_w, GLOBAL_MARGIN + r * box_h, 
-                     GLOBAL_MARGIN + c * box_w + box_w - gap, GLOBAL_MARGIN + r * box_h + box_h - gap]
-            
+            if day == 0:
+                continue
+            coords = [
+                global_margin + c * box_w,
+                global_margin + r * box_h,
+                global_margin + c * box_w + box_w - gap,
+                global_margin + r * box_h + box_h - gap,
+            ]
+
             day_events = event_map.get(day, [])
-            is_no_stream = any("NO STREAM" in ev.get('summary', '').upper() for ev in day_events)
+            is_no_stream = any("NO STREAM" in ev.get("summary", "").upper() for ev in day_events)
             has_events = len(day_events) > 0
 
             if day == now.day:
-                today_data = coords
+                today_coords = coords
                 continue
 
-            # Days without streams or events use the dimmed grey style; days with events get neon purple bloom
             if not has_events or is_no_stream:
-                draw.rounded_rectangle(coords, radius=15, outline=(100, 100, 120, 50), width=2, fill=(20, 20, 30, 150))
-                draw.text((coords[0] + 18, coords[1] + 18), str(day), font=num_f, fill=(255, 255, 255, 60))
+                draw.rounded_rectangle(
+                    coords,
+                    radius=15,
+                    outline=(100, 100, 120, 70),
+                    width=2,
+                    fill=(20, 20, 30, 165),
+                )
+                draw.text((coords[0] + 18, coords[1] + 16), str(day), font=num_f, fill=(255, 255, 255, 85))
                 if has_events:
                     draw_centered_events(draw, coords, day_events, font_path, box_w, gap, is_grey=True)
             else:
                 draw_heavy_neon_bloom(draw, coords, NEON_PURPLE_GLOW, intensity=10)
-                draw.rounded_rectangle(coords, radius=15, fill=(15, 5, 25, 200))
-                draw.text((coords[0] + 18, coords[1] + 18), str(day), font=num_f, fill=(255, 255, 255, 130))
+                draw.rounded_rectangle(coords, radius=15, fill=(15, 5, 25, 205))
+                draw.text((coords[0] + 18, coords[1] + 16), str(day), font=num_f, fill=(255, 255, 255, 150))
                 draw_centered_events(draw, coords, day_events, font_path, box_w, gap)
 
-    if today_data:
-        draw_heavy_neon_bloom(draw, today_data, ACCENT_GOLD_GLOW, intensity=22)
-        draw.rounded_rectangle(today_data, radius=15, fill=(50, 30, 10, 230))
-        draw.text((today_data[0] + 18, today_data[1] + 18), str(now.day), font=num_f, fill=(255, 255, 255, 255))
-        draw_centered_events(draw, today_data, event_map.get(now.day, []), font_path, box_w, gap)
+    if today_coords:
+        draw_heavy_neon_bloom(draw, today_coords, ACCENT_GOLD_GLOW, intensity=20)
+        draw.rounded_rectangle(today_coords, radius=15, fill=(50, 30, 10, 235))
+        draw.text(
+            (today_coords[0] + 18, today_coords[1] + 16),
+            str(now.day),
+            font=num_f,
+            fill=(255, 255, 255, 255),
+        )
+        draw_centered_events(draw, today_coords, event_map.get(now.day, []), font_path, box_w, gap)
 
-    title_text = now.strftime("%B").upper()
-    tx, ty = get_month_title_position(month_cal, box_w, box_h, GLOBAL_MARGIN, GLOBAL_MARGIN)
-    draw.text((tx, ty), title_text, font=title_f, fill=ACCENT_GOLD_GLOW, anchor="mm")
+    title_text = now.strftime("%B %Y").upper()
+    draw_month_title(draw, title_text, title_font_path, month_cal, box_w, box_h, global_margin, global_margin)
 
     img.convert("RGB").save(SAVE_PATH)
 
+
 def post_to_discord():
-    if not WEBHOOK_URL: return
-    
-    # 1. Read the message ID we saved from the last run
+    if not WEBHOOK_URL:
+        print("No DISCORD_WEBHOOK_URL set; skipping Discord post.")
+        return
+
     old_id = None
     if os.path.exists(ID_FILE):
-        with open(ID_FILE, "r") as f:
+        with open(ID_FILE, "r", encoding="utf-8") as f:
             old_id = f.read().strip()
 
-    # 2. Define the JSON payload. 
-    # 'attachments': [] is vital to prevent "ghost" images when editing (PATCH).
-    payload = {
-        "embeds": [{
-            "image": {"url": "attachment://calendar.png"}, 
-            "color": 16761095
-        }],
-        "attachments": [] 
-    }
-    
     if not os.path.exists(SAVE_PATH):
         print(f"Error: {SAVE_PATH} not found!")
         return
 
-    with open(SAVE_PATH, "rb") as f:
-        files = {"file": ("calendar.png", f, "image/png")}
-        
-        # 3. SILENT UPDATE (PATCH)
-        if old_id and old_id.lower() != 'none':
-            try:
-                res = requests.patch(
-                    f"{WEBHOOK_URL}/messages/{old_id}?wait=true", 
-                    data={"payload_json": json.dumps(payload)}, 
-                    files=files
-                )
-                if res.status_code == 200:
-                    print(f"SILENT UPDATE SUCCESS: Updated message {old_id}")
-                    return 
-                else:
-                    print(f"Silent update failed (Status {res.status_code}). Message may be deleted.")
-            except Exception as e:
-                print(f"Error during patch update: {e}")
+    patch_payload = {
+        "embeds": [{"image": {"url": "attachment://calendar.png"}, "color": 16761095}],
+        "attachments": [],
+    }
+    post_payload = {
+        "embeds": [{"image": {"url": "attachment://calendar.png"}, "color": 16761095}],
+    }
 
-        # 4. FALLBACK: NEW POST (POST)
-        del payload["attachments"]
-        res = requests.post(f"{WEBHOOK_URL}?wait=true", data={"payload_json": json.dumps(payload)}, files=files)
-        if res.status_code in [200, 201, 204]:
-            new_id = res.json().get('id')
-            with open(ID_FILE, "w") as f:
-                f.write(str(new_id))
-            print(f"NEW MESSAGE CREATED & ID SAVED: {new_id}")
+    with open(SAVE_PATH, "rb") as f:
+        if old_id and old_id.lower() != "none":
+            try:
+                f.seek(0)
+                res = requests.patch(
+                    f"{WEBHOOK_URL}/messages/{old_id}?wait=true",
+                    data={"payload_json": json.dumps(patch_payload)},
+                    files={"file": ("calendar.png", f, "image/png")},
+                    timeout=30,
+                )
+                if res.status_code in (200, 204):
+                    print(f"SILENT UPDATE SUCCESS: Updated message {old_id}")
+                    return
+                print(f"Silent update failed (Status {res.status_code}). Creating new message.")
+            except Exception as exc:
+                print(f"Error during patch update: {exc}")
+
+        f.seek(0)
+        res = requests.post(
+            f"{WEBHOOK_URL}?wait=true",
+            data={"payload_json": json.dumps(post_payload)},
+            files={"file": ("calendar.png", f, "image/png")},
+            timeout=30,
+        )
+        if res.status_code in (200, 201, 204) and res.content:
+            new_id = res.json().get("id")
+            if new_id:
+                with open(ID_FILE, "w", encoding="utf-8") as id_f:
+                    id_f.write(str(new_id))
+                print(f"NEW MESSAGE CREATED & ID SAVED: {new_id}")
+        else:
+            print(f"Discord post failed (Status {res.status_code}): {res.text}")
+
 
 if __name__ == "__main__":
-    t = get_local_now()
-    create_image(get_events(t), t)
+    now_local = get_local_now()
+    calendar_events = get_events(now_local)
+    create_image(calendar_events, now_local)
     post_to_discord()
